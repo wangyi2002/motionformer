@@ -25,19 +25,19 @@ class DynamicGCN(nn.Module):
         
         # 初始化邻接矩阵 (对角线为1表示自身，有连接的为1)
         adj_init = torch.eye(num_joints, **factory_kwargs)
+        
         noise = torch.randn(num_joints, num_joints, **factory_kwargs) * 0.01
         self.adj = nn.Parameter(adj_init + noise)
         
-    
+        # 2. 轻量化特征映射：使用 Depthwise 卷积对齐 Mamba 的参数规模
         self.conv = nn.Conv1d(
             in_channels=channels, 
             out_channels=channels, 
             kernel_size=1, 
-            groups=channels,  
+            groups=channels,  # 关键！深度可分离，严控参数量
             **factory_kwargs
         )
         self.act = nn.SiLU()
-
 
     def forward(self, x):
         # x shape: [Batch, Channels, Joints]
@@ -147,129 +147,11 @@ class MAM(nn.Module):
         )
 
 
-      #动态 GCN Spatial 
+        # --- 新增：动态 GCN (专门给 Spatial 模式用) ---
         self.gcn_x = DynamicGCN(channels=self.d_inner // 2, num_joints=17,factory_kwargs=factory_kwargs)
         self.gcn_z = DynamicGCN(channels=self.d_inner // 2, num_joints=17,factory_kwargs=factory_kwargs)
 
-        
-        # # 权威双向 Mamba (Vision Mamba, Vim) 标准实现: 反向参数组
-        # # ==========================================================
-        # # 1. 反向的 1D 卷积 (让局部滑窗也能感知时间倒流)
-        # self.conv1d_x_bwd = nn.Conv1d(
-        #     in_channels=self.d_inner // 2, out_channels=self.d_inner // 2,
-        #     bias=conv_bias // 2, kernel_size=d_conv, groups=self.d_inner // 2, **factory_kwargs
-        # )
-        
-        # # 2. 反向的 x_proj 和 dt_proj
-        # self.x_proj_bwd = nn.Linear(
-        #     self.d_inner // 2, self.dt_rank + self.d_state * 2, bias=False, **factory_kwargs
-        # )
-        # self.dt_proj_bwd = nn.Linear(self.dt_rank, self.d_inner // 2, bias=True, **factory_kwargs)
 
-        # # 3. 反向 dt 的数学初始化 (必须严格遵守，否则 SSM 会爆炸)
-        # dt_bwd = torch.exp(
-        #     torch.rand(self.d_inner // 2, **factory_kwargs) * (math.log(dt_max) - math.log(dt_min)) + math.log(dt_min)
-        # ).clamp(min=dt_init_floor)
-        # inv_dt_bwd = dt_bwd + torch.log(-torch.expm1(-dt_bwd))
-        # with torch.no_grad():
-        #     self.dt_proj_bwd.bias.copy_(inv_dt_bwd)
-        # self.dt_proj_bwd.bias._no_reinit = True
-
-        # # 4. 反向的状态转移矩阵 A 和 D
-        # self.A_log_bwd = nn.Parameter(A_log.clone()) # 使用相同初始值起步
-        # self.A_log_bwd._no_weight_decay = True
-        # self.D_bwd = nn.Parameter(torch.ones(self.d_inner // 2, device=device))
-        # self.D_bwd._no_weight_decay = True
-        # # ==========================================================
-
-    # def forward(self, hidden_states):
-    #     B, T, J, C = hidden_states.shape
-
-    #     # --- 1. 数据重排与模式确认 ---
-    #     if self.mode == 'spatial':
-    #         hidden_states = rearrange(hidden_states, 'b t j c -> (b t) j c')
-    #         seqlen = J
-    #     elif self.mode == 'temporal':
-    #         hidden_states = rearrange(hidden_states, 'b t j c -> (b j) t c')
-    #         seqlen = T
-    #     else:
-    #         raise ValueError(f"Invalid mode: {self.mode}")
-
-    #     # --- 2. 初始投影与分支切分 ---
-    #     xz = self.in_proj(hidden_states)
-    #     xz = rearrange(xz, "b l d -> b d l")
-    #     x, z = xz.chunk(2, dim=1)
-
-    #     # --- 3. 核心异构处理流 ---
-    #     if self.mode == 'spatial':
-    #         # ========================================
-    #         # 路径 A：Spatial 模式 (GCN + 单向扫描)
-    #         # ========================================
-    #         x_out = self.gcn_x(x)
-    #         z = self.gcn_z(z)
-            
-    #         x_dbl = self.x_proj(rearrange(x_out, "b d l -> (b l) d"))
-    #         dt, B_param, C_param = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=-1)
-    #         dt = rearrange(self.dt_proj(dt), "(b l) d -> b d l", l=seqlen)
-    #         B_param = rearrange(B_param, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-    #         C_param = rearrange(C_param, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-            
-    #         A = -torch.exp(self.A_log.float())
-    #         y_scan = selective_scan_fn(x_out, dt, A, B_param, C_param, self.D.float(), z=None,
-    #                               delta_bias=self.dt_proj.bias.float(), delta_softplus=True)
-    #         x_final = y_scan
-
-    #     elif self.mode == 'temporal':
-    #         # ========================================
-    #         # 路径 B：Temporal 模式 (Vim 标准双向扫描)
-    #         # ========================================
-    #         # 【正向分支】
-    #         x_fwd = F.silu(F.conv1d(x, self.conv1d_x.weight, self.conv1d_x.bias, padding='same', groups=self.d_inner // 2))
-    #         x_dbl_fwd = self.x_proj(rearrange(x_fwd, "b d l -> (b l) d"))
-    #         dt_fwd, B_fwd, C_fwd = torch.split(x_dbl_fwd, [self.dt_rank, self.d_state, self.d_state], dim=-1)
-    #         dt_fwd = rearrange(self.dt_proj(dt_fwd), "(b l) d -> b d l", l=seqlen)
-    #         B_fwd = rearrange(B_fwd, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-    #         C_fwd = rearrange(C_fwd, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-    #         A_fwd = -torch.exp(self.A_log.float())
-            
-    #         y_fwd = selective_scan_fn(x_fwd, dt_fwd, A_fwd, B_fwd, C_fwd, self.D.float(), z=None,
-    #                                   delta_bias=self.dt_proj.bias.float(), delta_softplus=True)
-
-    #         # 【反向分支】在进入 1D Conv 前进行翻转
-    #         x_bwd_input = torch.flip(x, dims=[-1])
-    #         x_bwd = F.silu(F.conv1d(x_bwd_input, self.conv1d_x_bwd.weight, self.conv1d_x_bwd.bias, padding='same', groups=self.d_inner // 2))
-            
-    #         x_dbl_bwd = self.x_proj_bwd(rearrange(x_bwd, "b d l -> (b l) d"))
-    #         dt_bwd, B_bwd, C_bwd = torch.split(x_dbl_bwd, [self.dt_rank, self.d_state, self.d_state], dim=-1)
-    #         dt_bwd = rearrange(self.dt_proj_bwd(dt_bwd), "(b l) d -> b d l", l=seqlen)
-    #         B_bwd = rearrange(B_bwd, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-    #         C_bwd = rearrange(C_bwd, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-    #         A_bwd = -torch.exp(self.A_log_bwd.float())
-            
-    #         y_bwd_flipped = selective_scan_fn(x_bwd, dt_bwd, A_bwd, B_bwd, C_bwd, self.D_bwd.float(), z=None,
-    #                                           delta_bias=self.dt_proj_bwd.bias.float(), delta_softplus=True)
-    #         # 扫描结束后将结果翻转回正常时序
-    #         y_bwd = torch.flip(y_bwd_flipped, dims=[-1])
-
-    #         # 【融合】正反向结果相加
-    #         x_final = y_fwd + y_bwd
-            
-    #         # 【Z门控分支】Temporal 下依然使用 1D 卷积处理门控
-    #         z = F.silu(F.conv1d(z, self.conv1d_z.weight, self.conv1d_z.bias, padding='same', groups=self.d_inner // 2))
-
-    #     # --- 4. 门控合并与输出映射 ---
-    #     y = torch.cat([x_final, z], dim=1)
-    #     y = rearrange(y, "b d l -> b l d")
-    #     out = self.out_proj(y)
-
-    #     # --- 5. 还原至 4D 张量 ---
-    #     if self.mode == 'spatial':
-    #         out = rearrange(out, '(b t) j c -> b t j c', b=B, t=T)
-    #     elif self.mode == 'temporal':
-    #         out = rearrange(out, '(b j) t c -> b t j c', b=B, j=J)
-
-    #     return out
-   
     def forward(self, hidden_states):
         B, T, J, C = hidden_states.shape
 
@@ -326,6 +208,4 @@ class MAM(nn.Module):
             out = rearrange(out, '(b j) t c -> b t j c', b=B, j=J)
 
         return out
-
-
 

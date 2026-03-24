@@ -1,5 +1,5 @@
 from collections import OrderedDict
-#import math sddwe
+
 import torch
 from torch import nn
 from timm.models.layers import DropPath
@@ -11,8 +11,7 @@ from model.modules.tcn import MultiScaleTCN
 from model.modules.mamba import MAM
 from model.modules.hypergraph import HGN
 # from model.modules.dyt import DyT
-from model.modules.mam2 import MAM2
-# from model.modules.mamba import ParallelGraphMambaBlock
+# from mamba_ssm import Mamba2
 
 
 class AGFormerBlock(nn.Module):
@@ -47,14 +46,12 @@ class AGFormerBlock(nn.Module):
                              expand=1,
                              mode=mode
                              )
-
-            # self.mixer =MAM2(   
-            #                     d_model=dim,
-            #                     d_state=16, 
-            #                     d_conv=3,
-            #                     expand=1,
-            #                     headdim=8,
-            #                     mode=mode
+            # self.mixer = Mamba2(
+            #                 # This module uses roughly 3 * expand * d_model^2 parameters
+            #                 d_model=dim, # Model dimension d_model
+            #                 d_state=8,  # SSM state expansion factor, typically 64 or 128
+            #                 d_conv=3,    # Local convolution width
+            #                 expand=1,    # Block expansion factor
             #                 )
         else:
             raise NotImplementedError("AGFormer mixer_type is either attention or graph")
@@ -129,10 +126,6 @@ class MotionAGFormerBlock(nn.Module):
                                                use_temporal_similarity=use_temporal_similarity,
                                                neighbour_num=neighbour_num,
                                                n_frames=n_frames)
-
-
-
-
 
         # ST Graph branch
         # if graph_only:
@@ -210,52 +203,6 @@ class MotionAGFormerBlock(nn.Module):
         #     # x = (x_attn + x_graph) * 0.5
         #     x =  x_attn
         return x
-
-
-##空间gcn+时间mamba
-# class MotionAGFormerBlock(nn.Module):
-#     """
-#     Implementation of MotionAGFormer block. It has two ST and TS branches followed by adaptive fusion.
-#     """
-
-#     def __init__(self, dim, mod="mamba", mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop=0., drop_path=0.,
-#                  num_heads=8, use_layer_scale=True, qkv_bias=False, qk_scale=None, layer_scale_init_value=1e-5,
-#                  use_adaptive_fusion=False, hierarchical=False, use_temporal_similarity=True,
-#                  temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243):
-#         super().__init__()
-#         self.hierarchical = hierarchical
-#         self.mod = mod 
-
-#         if mod == "attention":
-#             # ST Attention branch (保持你原来的逻辑不变)
-#             self.spatial = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
-#                                          qk_scale, use_layer_scale, layer_scale_init_value,
-#                                          mode='spatial', mixer_type="attention",
-#                                          use_temporal_similarity=use_temporal_similarity,
-#                                          neighbour_num=neighbour_num,
-#                                          n_frames=n_frames)
-#             self.temporal = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
-#                                           qk_scale, use_layer_scale, layer_scale_init_value,
-#                                           mode='temporal', mixer_type="attention",
-#                                           use_temporal_similarity=use_temporal_similarity,
-#                                           neighbour_num=neighbour_num,
-#                                           n_frames=n_frames)
-                                          
-#         elif mod == "mamba":
-#             # 【核心替换】：直接调用我们写好的“端到端并行 Graph-Mamba 块”
-#             self.mamba_parallel = ParallelGraphMambaBlock(d_model=dim,drop_path=drop_path)
-
-
-#     def forward(self, x):
-       
-#             # 标准非 hierarchical 模式
-#             if self.mod == "mamba":
-#                 x = self.mamba_parallel(x)
-#             elif self.mod == "attention":
-#                 x = self.temporal(self.spatial(x))
-
-#             return x
-
 
 
 def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop_rate=0., drop_path_rate=0.,
