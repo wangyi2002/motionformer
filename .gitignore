@@ -1,0 +1,14 @@
+.idea
+*.tar.xz
+*.pyc
+wandb/
+checkpoint/
+data/
+configs/
+demos/
+figure/
+
+__pycache__/
+*.py[cod]
+.vscode/
+.DS_Stor
