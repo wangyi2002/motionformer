@@ -243,10 +243,11 @@ class DynamicGCN(nn.Module):
             
         # 3. 转换为 -inf 掩码 (为了加在可学习参数上)
         inf_mask = torch.where(mask == 0, float('-inf'), 0.0)
-        self.register_buffer('inf_mask', inf_mask) # 注册为 buffer，随模型保存但不更新梯度
+        self.register_buffer('inf_mask', inf_mask) 
         
-        # 4. 可学习的邻接矩阵权重 (仅在 mask 允许的地方生效)
-        self.adj = nn.Parameter(torch.randn(num_joints, num_joints, **factory_kwargs) * 0.01)
+       
+        init_adj = mask + torch.randn(num_joints, num_joints, **factory_kwargs) * 0.01
+        self.adj = nn.Parameter(init_adj)
     
         # 5. 深度可分离卷积，微调通道特征
         self.conv = nn.Conv1d(
@@ -273,8 +274,7 @@ class DynamicGCN(nn.Module):
 
         out = self.conv(x_res)
         return self.act(out)
-
-
+    
 # ==========================================================
 # Mamba 块：整合了并联 GCN 门控注入与时间维度扫描
 # ==========================================================
@@ -375,10 +375,13 @@ class MAM(nn.Module):
             self.gcn_x = DynamicGCN(channels=self.d_inner // 2, num_joints=17, factory_kwargs=factory_kwargs)
             self.gcn_z = DynamicGCN(channels=self.d_inner // 2, num_joints=17, factory_kwargs=factory_kwargs)
             
-            # 初始值设为 -2.0，经过 sigmoid 后约为 0.119
-            # 确保训练初期 GCN 仅作为微弱的辅助特征，防止拉崩原版 Mamba
-            self.gate_x = nn.Parameter(torch.tensor([-2.0], **factory_kwargs))
-            self.gate_z = nn.Parameter(torch.tensor([-2.0], **factory_kwargs))
+            # ==========================================
+            # 核心升级：通道级可学习门控 (Channel-wise Gate)
+            # 形状设为 [Channels, 1, 1]，完美广播到 [B*T, C, J]
+            # ==========================================
+            channels = self.d_inner // 2
+            self.gate_x = nn.Parameter(torch.full((channels, 1, 1), -2.0, **factory_kwargs))
+            self.gate_z = nn.Parameter(torch.full((channels, 1, 1), -2.0, **factory_kwargs))
 
     def forward(self, hidden_states):
         B, T, J, C = hidden_states.shape
@@ -443,3 +446,4 @@ class MAM(nn.Module):
             out = rearrange(out, '(b j) t c -> b t j c', b=B, j=J)
 
         return out
+    
