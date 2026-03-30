@@ -88,6 +88,7 @@ def train_one_epoch(args, model, train_loader, optimizer, device, losses):
         losses['total'].update(loss_total.item(), batch_size)
 
         loss_total.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
 def evaluate(args, model, test_loader, datareader, device):

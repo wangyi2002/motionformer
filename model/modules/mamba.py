@@ -380,8 +380,8 @@ class MAM(nn.Module):
             # 形状设为 [Channels, 1, 1]，完美广播到 [B*T, C, J]
             # ==========================================
             channels = self.d_inner // 2
-            self.gate_x = nn.Parameter(torch.full((channels, 1, 1), -2.0, **factory_kwargs))
-            self.gate_z = nn.Parameter(torch.full((channels, 1, 1), -2.0, **factory_kwargs))
+            self.gate_x = nn.Parameter(torch.full((channels, 1), -2.0, **factory_kwargs))
+            self.gate_z = nn.Parameter(torch.full((channels, 1), -2.0, **factory_kwargs))
 
     def forward(self, hidden_states):
         B, T, J, C = hidden_states.shape
@@ -411,8 +411,8 @@ class MAM(nn.Module):
             gcn_feat_z = self.gcn_z(z)
             
             # 计算门控系数 α
-            alpha_x = torch.sigmoid(self.gate_x).unsqueeze(-1).unsqueeze(-1)
-            alpha_z = torch.sigmoid(self.gate_z).unsqueeze(-1).unsqueeze(-1)
+            alpha_x = torch.sigmoid(self.gate_x).unsqueeze(0)
+            alpha_z = torch.sigmoid(self.gate_z).unsqueeze(0)
             
             # 主干特征融合
             x = x + alpha_x * gcn_feat_x
