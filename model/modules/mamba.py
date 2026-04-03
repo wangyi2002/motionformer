@@ -311,14 +311,13 @@ class MAM(nn.Module):
         self.use_fast_path = use_fast_path
         self.layer_idx = layer_idx
 
-        # 投影层
+
         self.in_proj = nn.Linear(self.d_model, self.d_inner, bias=bias, **factory_kwargs)
         self.x_proj = nn.Linear(
             self.d_inner // 2, self.dt_rank + self.d_state * 2, bias=False, **factory_kwargs
         )
         self.dt_proj = nn.Linear(self.dt_rank, self.d_inner // 2, bias=True, **factory_kwargs)
 
-        # 初始化 dt_proj 权重
         dt_init_std = self.dt_rank ** -0.5 * dt_scale
         if dt_init == "constant":
             nn.init.constant_(self.dt_proj.weight, dt_init_std)
@@ -350,7 +349,7 @@ class MAM(nn.Module):
 
         self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=bias, **factory_kwargs)
 
-        # 1D 卷积 (修复了 GPT 提到的 bias=conv_bias // 2 的 Bug)
+        # 1D 卷积 
         self.conv1d_x = nn.Conv1d(
             in_channels=self.d_inner // 2,
             out_channels=self.d_inner // 2,
@@ -368,17 +367,12 @@ class MAM(nn.Module):
             **factory_kwargs,
         )
 
-        # ==========================================================
-        # 空间模式专属：并联 GCN 及 可学习门控 (Learnable Gates)
-        # ==========================================================
+     
         if self.mode == 'spatial':
             self.gcn_x = DynamicGCN(channels=self.d_inner // 2, num_joints=17, factory_kwargs=factory_kwargs)
             self.gcn_z = DynamicGCN(channels=self.d_inner // 2, num_joints=17, factory_kwargs=factory_kwargs)
             
-            # ==========================================
-            # 核心升级：通道级可学习门控 (Channel-wise Gate)
-            # 形状设为 [Channels, 1, 1]，完美广播到 [B*T, C, J]
-            # ==========================================
+           
             channels = self.d_inner // 2
             self.gate_x = nn.Parameter(torch.full((channels, 1), -2.0, **factory_kwargs))
             self.gate_z = nn.Parameter(torch.full((channels, 1), -2.0, **factory_kwargs))
@@ -386,7 +380,7 @@ class MAM(nn.Module):
     def forward(self, hidden_states):
         B, T, J, C = hidden_states.shape
 
-        # 1. 维度重排
+     
         if self.mode == 'spatial':
             hidden_states = rearrange(hidden_states, 'b t j c -> (b t) j c')
             seqlen = J

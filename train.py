@@ -88,7 +88,11 @@ def train_one_epoch(args, model, train_loader, optimizer, device, losses):
         losses['total'].update(loss_total.item(), batch_size)
 
         loss_total.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        
+      #梯度裁剪
+        total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+     # 将 total_norm 记录到 losses 字典里
+        losses['grad_norm'].update(total_norm.item(), batch_size)
         optimizer.step()
 
 def evaluate(args, model, test_loader, datareader, device):
@@ -264,9 +268,29 @@ def train(args, opts):
     print(f"[INFO] Number of parameters: {n_params:,}")
 
     lr = args.learning_rate
-    optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()),
-                            lr=lr,
-                            weight_decay=args.weight_decay)
+    # optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()),
+    #                         lr=lr,
+    #                         weight_decay=args.weight_decay)
+   # --- ---
+    decay_params = []
+    no_decay_params = []
+    
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        # 把 gate, adj 以及所有的 bias 和 LayerNorm(norm) 权重放进“免衰减区”
+        if 'gate' in name or 'adj' in name or 'bias' in name or 'norm' in name:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    optimizer_grouped_parameters = [
+        {'params': decay_params, 'weight_decay': args.weight_decay},
+        {'params': no_decay_params, 'weight_decay': 0.0}  # 核心！这些参数不做衰减
+    ]
+    
+    optimizer = optim.AdamW(optimizer_grouped_parameters, lr=lr)
+   
+
     lr_decay = args.lr_decay
     epoch_start = 0
     min_mpjpe = float('inf')  # Used for storing the best model
@@ -317,7 +341,7 @@ def train(args, opts):
             exit()
 
         print(f"[INFO] epoch {epoch}")
-        loss_names = ['3d_pose', '3d_scale', '2d_proj', 'lg', 'lv', '3d_velocity', 'angle', 'angle_velocity', 'total']
+        loss_names = ['3d_pose', '3d_scale', '2d_proj', 'lg', 'lv', '3d_velocity', 'angle', 'angle_velocity', 'total','grad_norm']
         losses = {name: AverageMeter() for name in loss_names}
 
         train_one_epoch(args, model, train_loader, optimizer, device, losses)
@@ -332,6 +356,27 @@ def train(args, opts):
         joint_label_errors = {}
         for joint_idx in range(args.num_joints):
             joint_label_errors[f"eval_joints/{H36M_JOINT_TO_LABEL[joint_idx]}"] = joints_error[joint_idx]
+        
+        # 提取网络内部的门控和图拓扑状态用于 Wandb 监控
+        # ==========================================================
+        gate_values = []
+        adj_entropies = []
+        
+        for name, module in model.named_modules():
+            if module.__class__.__name__ == 'DynamicGCN':
+                masked_adj = module.adj + module.inf_mask
+                prob = torch.nn.functional.softmax(masked_adj, dim=-1)
+                entropy = -(prob * torch.log(prob + 1e-8)).sum(dim=-1).mean()
+                adj_entropies.append(entropy.item())
+                
+        for name, param in model.named_parameters():
+            if 'gate_x' in name or 'gate_z' in name:
+                active_gate = torch.sigmoid(param).mean().item()
+                gate_values.append(active_gate)
+
+        avg_gate_mean = sum(gate_values) / len(gate_values) if gate_values else 0.0
+        avg_adj_entropy = sum(adj_entropies) / len(adj_entropies) if adj_entropies else 0.0
+        
         if opts.use_wandb:
             wandb.log({
                 'lr': lr,
@@ -344,6 +389,11 @@ def train(args, opts):
                 'train/loss_angle': losses['angle'].avg,
                 'train/angle_velocity': losses['angle_velocity'].avg,
                 'train/total': losses['total'].avg,
+               #new
+                'monitor/grad_norm': losses['grad_norm'].avg,
+                'monitor/gate_mean': avg_gate_mean,
+                'monitor/adj_entropy': avg_adj_entropy,
+                
                 'eval/mpjpe': mpjpe,
                 'eval/acceleration_error': acceleration_error,
                 'eval/min_mpjpe': min_mpjpe,
