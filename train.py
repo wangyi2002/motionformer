@@ -271,25 +271,33 @@ def train(args, opts):
     # optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()),
     #                         lr=lr,
     #                         weight_decay=args.weight_decay)
-   # --- ---
     decay_params = []
     no_decay_params = []
-    
+
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        # 把 gate, adj 以及所有的 bias 和 LayerNorm(norm) 权重放进“免衰减区”
-        if 'gate' in name or 'adj' in name or 'bias' in name or 'norm' in name:
+            
+        # 1. 拦截 Mamba 官方底层的免死金牌 (如 A_log, D 等)
+        if hasattr(param, "_no_weight_decay") and param._no_weight_decay:
             no_decay_params.append(param)
+            
+        elif len(param.shape) == 1 or name.endswith(".bias"):
+            no_decay_params.append(param)
+        elif "gate" in name or "adj" in name or  'pos_embed' in name:
+            no_decay_params.append(param)
+            
         else:
             decay_params.append(param)
+
+    # 组装优化器参数字典
     optimizer_grouped_parameters = [
         {'params': decay_params, 'weight_decay': args.weight_decay},
-        {'params': no_decay_params, 'weight_decay': 0.0}  # 核心！这些参数不做衰减
+        {'params': no_decay_params, 'weight_decay': 0.0}  # 核心豁免区
     ]
+
+    optimizer = torch.optim.AdamW(optimizer_grouped_parameters, lr=lr)
     
-    optimizer = optim.AdamW(optimizer_grouped_parameters, lr=lr)
-   
 
     lr_decay = args.lr_decay
     epoch_start = 0
