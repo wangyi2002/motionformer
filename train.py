@@ -1,5 +1,8 @@
 import argparse
+import math
 import os
+import shutil
+from datetime import datetime
 
 import numpy as np
 import pkg_resources
@@ -44,6 +47,37 @@ def parse_args():
     parser.add_argument('--eval-only', action='store_true')
     opts = parser.parse_args()
     return opts
+
+
+def set_optimizer_lr(optimizer, lr):
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
+
+
+def get_epoch_lr(args, epoch, base_lr):
+    scheduler_type = str(getattr(args, 'lr_scheduler', 'exponential')).lower()
+
+    if scheduler_type == 'cosine':
+        warmup_epochs = max(0, int(getattr(args, 'warmup_epochs', 0)))
+        total_epochs = max(1, int(getattr(args, 'epochs', 1)))
+        min_lr_scale = float(getattr(args, 'min_lr_scale', 0.1))
+        min_lr_scale = max(0.0, min(1.0, min_lr_scale))
+        min_lr = base_lr * min_lr_scale
+
+        # 线性 warmup
+        if warmup_epochs > 0 and epoch < warmup_epochs:
+            return base_lr * float(epoch + 1) / float(warmup_epochs)
+
+        # 余弦退火
+        cosine_total = max(1, total_epochs - warmup_epochs)
+        cosine_epoch = max(0, epoch - warmup_epochs)
+        progress = min(1.0, float(cosine_epoch) / float(max(1, cosine_total - 1)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr + (base_lr - min_lr) * cosine
+
+    # 默认：指数衰减
+    lr_decay = float(getattr(args, 'lr_decay', 0.99))
+    return base_lr * (lr_decay ** epoch)
 
 
 def train_one_epoch(args, model, train_loader, optimizer, device, losses):
@@ -237,6 +271,57 @@ def save_checkpoint(checkpoint_path, epoch, lr, optimizer, model, min_mpjpe, wan
     }, checkpoint_path)
 
 
+def maybe_print_model_macs(args, model, device):
+    """
+    打印模型计算量（MACs）与换算后的 FLOPs 信息。
+    约定：1 MAC ≈ 2 FLOPs
+    """
+    try:
+        from torchprofile import profile_macs
+    except Exception as e:
+        print(f"[WARN] Skip MACs profiling: torchprofile unavailable ({e})")
+        return
+
+    try:
+        model_for_profile = model.module if hasattr(model, 'module') else model
+        was_training = model_for_profile.training
+        model_for_profile.eval()
+
+        sample = torch.randn(
+            (1, args.n_frames, args.num_joints, args.dim_in),
+            device=device,
+            dtype=torch.float32,
+        )
+
+        with torch.no_grad():
+            macs = profile_macs(model_for_profile, sample)
+
+        gmacs = macs / 1e9
+        gflops = (2.0 * macs) / 1e9
+        tflops = gflops / 1e3
+
+        print(f"[INFO] Model MACs: {macs:,.0f}")
+        print("[INFO] Formula: FLOPs = 2 × MACs")
+        print(f"[INFO] Approx FLOPs: {gflops:.3f} GFLOPs ({tflops:.6f} TFLOPs)")
+        print(f"[INFO] Approx MACs: {gmacs:.3f} GMACs")
+
+        if was_training:
+            model_for_profile.train()
+    except Exception as e:
+        print(f"[WARN] Failed to profile MACs: {e}")
+
+
+def backup_best_checkpoint(checkpoint_path_best, epoch, mpjpe):
+    """为当前最佳模型额外备份一份，避免后续覆盖或误操作丢失。"""
+    if not os.path.exists(checkpoint_path_best):
+        return None
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    backup_name = f"best_epoch_{epoch + 1:03d}_mpjpe_{mpjpe:.4f}_{stamp}.pth.tr"
+    backup_path = os.path.join(os.path.dirname(checkpoint_path_best), backup_name)
+    shutil.copy2(checkpoint_path_best, backup_path)
+    return backup_path
+
+
 def train(args, opts):
     print_args(args)
     create_directory_if_not_exists(opts.new_checkpoint)
@@ -266,11 +351,13 @@ def train(args, opts):
 
     n_params = count_param_numbers(model)
     print(f"[INFO] Number of parameters: {n_params:,}")
+    maybe_print_model_macs(args, model, device)
 
     lr = args.learning_rate
     # optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()),
     #                         lr=lr,
     #                         weight_decay=args.weight_decay)
+ 
     decay_params = []
     no_decay_params = []
 
@@ -297,9 +384,8 @@ def train(args, opts):
     ]
 
     optimizer = torch.optim.AdamW(optimizer_grouped_parameters, lr=lr)
-    
+   
 
-    lr_decay = args.lr_decay
     epoch_start = 0
     min_mpjpe = float('inf')  # Used for storing the best model
     wandb_id = opts.wandb_run_id if opts.wandb_run_id is not None else wandb.util.generate_id()
@@ -348,6 +434,9 @@ def train(args, opts):
             evaluate(args, model, test_loader, datareader, device)
             exit()
 
+        lr = get_epoch_lr(args, epoch, args.learning_rate)
+        set_optimizer_lr(optimizer, lr)
+
         print(f"[INFO] epoch {epoch}")
         loss_names = ['3d_pose', '3d_scale', '2d_proj', 'lg', 'lv', '3d_velocity', 'angle', 'angle_velocity', 'total','grad_norm']
         losses = {name: AverageMeter() for name in loss_names}
@@ -368,6 +457,10 @@ def train(args, opts):
         # 提取网络内部的门控和图拓扑状态用于 Wandb 监控
         # ==========================================================
         gate_values = []
+        gate_spatial_values = []
+        gate_temporal_values = []
+        gate_t_x_values = []
+        gate_t_z_values = []
         adj_entropies = []
         
         for name, module in model.named_modules():
@@ -378,11 +471,26 @@ def train(args, opts):
                 adj_entropies.append(entropy.item())
                 
         for name, param in model.named_parameters():
-            if 'gate_x' in name or 'gate_z' in name:
+            if 'gate_t_x' in name:
                 active_gate = torch.sigmoid(param).mean().item()
                 gate_values.append(active_gate)
+                gate_temporal_values.append(active_gate)
+                gate_t_x_values.append(active_gate)
+            elif 'gate_t_z' in name:
+                active_gate = torch.sigmoid(param).mean().item()
+                gate_values.append(active_gate)
+                gate_temporal_values.append(active_gate)
+                gate_t_z_values.append(active_gate)
+            elif 'gate_x' in name or 'gate_z' in name:
+                active_gate = torch.sigmoid(param).mean().item()
+                gate_values.append(active_gate)
+                gate_spatial_values.append(active_gate)
 
         avg_gate_mean = sum(gate_values) / len(gate_values) if gate_values else 0.0
+        avg_gate_spatial_mean = sum(gate_spatial_values) / len(gate_spatial_values) if gate_spatial_values else 0.0
+        avg_gate_temporal_mean = sum(gate_temporal_values) / len(gate_temporal_values) if gate_temporal_values else 0.0
+        avg_gate_t_x = sum(gate_t_x_values) / len(gate_t_x_values) if gate_t_x_values else 0.0
+        avg_gate_t_z = sum(gate_t_z_values) / len(gate_t_z_values) if gate_t_z_values else 0.0
         avg_adj_entropy = sum(adj_entropies) / len(adj_entropies) if adj_entropies else 0.0
         
         if opts.use_wandb:
@@ -400,6 +508,10 @@ def train(args, opts):
                #new
                 'monitor/grad_norm': losses['grad_norm'].avg,
                 'monitor/gate_mean': avg_gate_mean,
+                'monitor/gate_spatial_mean': avg_gate_spatial_mean,
+                'monitor/gate_temporal_mean': avg_gate_temporal_mean,
+                'monitor/gate_t_x_mean': avg_gate_t_x,
+                'monitor/gate_t_z_mean': avg_gate_t_z,
                 'monitor/adj_entropy': avg_adj_entropy,
                 
                 'eval/mpjpe': mpjpe,
@@ -414,7 +526,7 @@ def train(args, opts):
                 **joint_label_errors
             }, step=epoch + 1)
 
-        lr = decay_lr_exponentially(lr, lr_decay, optimizer)
+    # 学习率由 get_epoch_lr 在每个 epoch 开头统一更新
 
     if opts.use_wandb:
         artifact = wandb.Artifact(f'model', type='model')

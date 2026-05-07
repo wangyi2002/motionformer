@@ -272,7 +272,7 @@ def train(args, opts):
                             weight_decay=args.weight_decay)
                             
     # 【新增】定义余弦退火调度器
-    # T_max 设为总的训练 Epoch 数量
+    # T_max
     # eta_min 设为衰减的最终最小值（通常为 1e-6）
     scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 

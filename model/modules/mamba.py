@@ -11,6 +11,8 @@ class DynamicGCN(nn.Module):
     def __init__(self, channels, num_joints=17, factory_kwargs=None):
         super().__init__()
         factory_kwargs = factory_kwargs or {}
+        graph_kwargs = dict(factory_kwargs)
+        graph_kwargs["dtype"] = torch.float32
         
         # 1. 定义 H36M 物理骨架连线 (先验知识)
         h36m_skeleton = [
@@ -22,7 +24,7 @@ class DynamicGCN(nn.Module):
         ]
         
         # 2. 构建基础拓扑掩码 (0 表示断开，1 表示连接)
-        mask = torch.zeros(num_joints, num_joints, **factory_kwargs)
+        mask = torch.zeros(num_joints, num_joints, **graph_kwargs)
         for i in range(num_joints):
             mask[i, i] = 1  # 允许自连接
         for (i, j) in h36m_skeleton:
@@ -30,11 +32,12 @@ class DynamicGCN(nn.Module):
             mask[j, i] = 1  # 无向图双向连接
             
         # 3. 转换为 -inf 掩码 (为了加在可学习参数上)
-        inf_mask = torch.where(mask == 0, float('-inf'), 0.0)
+        inf_mask = torch.where(mask == 0, float('-inf'), 0.0).float()
         self.register_buffer('inf_mask', inf_mask) 
         
        
-        init_adj = mask + torch.randn(num_joints, num_joints, **factory_kwargs) * 0.01
+        # 邻接矩阵参数强制使用 fp32，避免 mixed precision 下 softmax 数值不稳定
+        init_adj = (mask + torch.randn(num_joints, num_joints, **graph_kwargs) * 0.01).float()
         self.adj = nn.Parameter(init_adj)
     
         # 5. 深度可分离卷积，微调通道特征
@@ -49,8 +52,9 @@ class DynamicGCN(nn.Module):
 
     def forward(self, x):
         # x shape: [Batch*T, Channels, Joints]
-        masked_adj = self.adj + self.inf_mask 
-        adj_normalized = F.softmax(masked_adj, dim=-1)
+        # 在 fp32 中完成邻接归一化，再 cast 回输入 dtype
+        masked_adj = self.adj.float() + self.inf_mask
+        adj_normalized = F.softmax(masked_adj, dim=-1).to(x.dtype)
         
         # 空间路由 (只有物理相连的节点才会交换信息)
         x_mixed = torch.einsum('bcj, jk -> bck', x, adj_normalized)
@@ -60,12 +64,13 @@ class DynamicGCN(nn.Module):
         return self.act(out)
 
 class DynamicTemporalGCN(nn.Module):
-    def __init__(self, channels, k=5):
+    def __init__(self, channels, k=5, causal=True):
         """
         k: 稀疏构图参数。每个时间节点只和全序列中最相似的 k 帧进行图卷积交互。
         """
         super().__init__()
         self.k = k
+        self.causal = causal
         
         # 降维投影，极大减少计算量，同时剥离冗余信息提取核心“语义”
         self.query = nn.Linear(channels, channels // 4)
@@ -76,18 +81,21 @@ class DynamicTemporalGCN(nn.Module):
         # x 的输入形状: [B*J, Channels, T]
         x_trans = rearrange(x, 'b c t -> b t c')
         
-        # 1. 特征投影
         q = self.query(x_trans)  # [B*J, T, C/4]
         k = self.key(x_trans)    # [B*J, T, C/4]
         v = self.value(x_trans)  # [B*J, T, C]
         
-        # 2. 动态生成时域图矩阵 (相似性分数图)
-        # 结果 attn 形状: [B*J, T, T]，表示 T 帧之间两两的相似度
         attn = torch.einsum('b t c, b s c -> b t s', q, k)
         attn = attn / (q.shape[-1] ** 0.5)
+
+        if self.causal:
+            seq_len = attn.shape[-1]
+            causal_mask = torch.triu(
+                torch.ones(seq_len, seq_len, device=attn.device, dtype=torch.bool), diagonal=1
+            )
+            attn = attn.masked_fill(causal_mask.unsqueeze(0), float('-inf'))
         
-        # 3. Top-K 稀疏化掩码 (Hard Mask 去噪)
-        # 斩断弱连接，只让最相关的时间切片进行跨帧信息交流
+        #Top-K 稀疏化掩码
         if self.k is not None and self.k < attn.shape[-1]:
             topk_vals, _ = torch.topk(attn, self.k, dim=-1)
             kth_vals = topk_vals[..., -1:]
@@ -96,17 +104,12 @@ class DynamicTemporalGCN(nn.Module):
             
         attn = attn.softmax(dim=-1)
         
-        # 4. 图卷积特征聚合
         out = torch.einsum('b t s, b s c -> b t c', attn, v)
-        
-        # 还原回通道在中间的形状: [B*J, Channels, T]
         out = rearrange(out, 'b t c -> b c t')
         return out   
 
     
-# ==========================================================
 # Mamba 块：整合了并联 GCN 门控注入与时间维度扫描
-# ==========================================================
 class MAM(nn.Module):
     def __init__(
             self,
@@ -123,6 +126,9 @@ class MAM(nn.Module):
             dt_init_floor=1e-4,
             conv_bias=True,
             bias=False,
+            temporal_bidirectional=False,
+            temporal_topk=5,
+            temporal_topk_causal=False,
             use_fast_path=True,
             layer_idx=None,
             device=None,
@@ -135,6 +141,9 @@ class MAM(nn.Module):
         self.d_conv = d_conv
         self.expand = expand
         self.mode = mode
+        self.temporal_bidirectional = temporal_bidirectional
+        self.temporal_topk = temporal_topk
+        self.temporal_topk_causal = temporal_topk_causal
         self.d_inner = int(self.expand * self.d_model)
         self.dt_rank = math.ceil(self.d_model / 16) if dt_rank == "auto" else dt_rank
         self.use_fast_path = use_fast_path
@@ -163,7 +172,6 @@ class MAM(nn.Module):
             self.dt_proj.bias.copy_(inv_dt)
         self.dt_proj.bias._no_reinit = True
 
-        # 状态转移参数 A, D
         A = repeat(
             torch.arange(1, self.d_state + 1, dtype=torch.float32, device=device),
             "n -> d n",
@@ -182,7 +190,7 @@ class MAM(nn.Module):
         self.conv1d_x = nn.Conv1d(
             in_channels=self.d_inner // 2,
             out_channels=self.d_inner // 2,
-            bias=conv_bias,  # <--- 已修复
+            bias=conv_bias,  
             kernel_size=d_conv,
             groups=self.d_inner // 2,
             **factory_kwargs,
@@ -190,7 +198,7 @@ class MAM(nn.Module):
         self.conv1d_z = nn.Conv1d(
             in_channels=self.d_inner // 2,
             out_channels=self.d_inner // 2,
-            bias=conv_bias,  # <--- 已修复
+            bias=conv_bias,  
             kernel_size=d_conv,
             groups=self.d_inner // 2,
             **factory_kwargs,
@@ -208,17 +216,30 @@ class MAM(nn.Module):
 
         elif self.mode == 'temporal':
             channels = self.d_inner // 2
-            # 引入动态时间图 (默认选取最相似的 5 帧建图)
-            self.temporal_gcn_x = DynamicTemporalGCN(channels, k=5)
-            self.temporal_gcn_z = DynamicTemporalGCN(channels, k=5)
+            # 动态时间图分支
+            self.temporal_gcn_x = DynamicTemporalGCN(
+                channels,
+                k=self.temporal_topk,
+                causal=self.temporal_topk_causal,
+            )
+            self.temporal_gcn_z = DynamicTemporalGCN(
+                channels,
+                k=self.temporal_topk,
+                causal=self.temporal_topk_causal,
+            )
             
-            # 时域门控初始值设为 -3.0 (极其谨慎的初始注入率，保证训练初期 Mamba 稳定)
             self.gate_t_x = nn.Parameter(torch.full((channels, 1), -3.0, **factory_kwargs))
             self.gate_t_z = nn.Parameter(torch.full((channels, 1), -3.0, **factory_kwargs))
-            
-            # 时域特征稳压器
             self.norm_t_x = nn.LayerNorm(channels, **factory_kwargs)
             self.norm_t_z = nn.LayerNorm(channels, **factory_kwargs)
+
+    def _build_ssm_params(self, x, seqlen):
+        x_dbl = self.x_proj(rearrange(x, "b d l -> (b l) d"))
+        dt, B_param, C_param = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=-1)
+        dt = rearrange(self.dt_proj(dt), "(b l) d -> b d l", l=seqlen)
+        B_param = rearrange(B_param, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
+        C_param = rearrange(C_param, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
+        return dt, B_param, C_param
 
     def forward(self, hidden_states):
         B, T, J, C = hidden_states.shape
@@ -255,11 +276,7 @@ class MAM(nn.Module):
             x = x + alpha_x * gcn_feat_x
             z = z + alpha_z * gcn_feat_z
             
-        # elif self.mode == 'temporal':
-        #     # 时间模式保持原版的局部 1D 卷积
-        #     x = F.silu(F.conv1d(x, self.conv1d_x.weight, self.conv1d_x.bias, padding='same', groups=self.d_inner // 2))
-        #     z = F.silu(F.conv1d(z, self.conv1d_z.weight, self.conv1d_z.bias, padding='same', groups=self.d_inner // 2))
-
+        
         elif self.mode == 'temporal':
             # 主干道：保留原版的局部 1D 卷积，负责高频去噪与短期平滑
             x_conv = F.silu(F.conv1d(x, self.conv1d_x.weight, self.conv1d_x.bias, padding='same', groups=self.d_inner // 2)) 
@@ -267,32 +284,57 @@ class MAM(nn.Module):
             
             # 辅车道：动态生成长程动作相似性图，提取图特征
             # 输入 shape: [(b j), c, t]
-            t_feat_x = self.temporal_gcn_x(x)
-            t_feat_z = self.temporal_gcn_z(z)
-            
-            # 注意：LayerNorm 作用在张量最后维度，因此需要临时重排
+            t_feat_x = self.temporal_gcn_x(x_conv)
+            t_feat_z = self.temporal_gcn_z(z_conv)
             t_feat_x = rearrange(self.norm_t_x(rearrange(t_feat_x, 'b c t -> b t c')), 'b t c -> b c t')
             t_feat_z = rearrange(self.norm_t_z(rearrange(t_feat_z, 'b c t -> b t c')), 'b t c -> b c t')
             
             # 门控结算：通道级路由
-            # gate_t_x 形状为 [C, 1]，加 unsqueeze(0) 变为 [1, C, 1] 完美对齐进行广播
             alpha_t_x = torch.sigmoid(self.gate_t_x).unsqueeze(0)
             alpha_t_z = torch.sigmoid(self.gate_t_z).unsqueeze(0)
-            
-            # 完美融合：主干线索 + 长程相似性动作外挂
-            x = x_conv + alpha_t_x * t_feat_x
-            z = z_conv + alpha_t_z * t_feat_z  
 
-        # 4. 准备 SSM 的动态参数
-        x_dbl = self.x_proj(rearrange(x, "b d l -> (b l) d"))
-        dt, B_param, C_param = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=-1)
-        dt = rearrange(self.dt_proj(dt), "(b l) d -> b d l", l=seqlen)
-        B_param = rearrange(B_param, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-        C_param = rearrange(C_param, "(b l) dstate -> b dstate l", l=seqlen).contiguous()
-        
-        # 5. Mamba 核心选择性扫描
-        y = selective_scan_fn(x, dt, A, B_param, C_param, self.D.float(), z=None,
-                              delta_bias=self.dt_proj.bias.float(), delta_softplus=True)
+            # 关键改动：Mamba 主干仅走连续时间线，不让 Top-K 图分支进入扫描输入
+            x = x_conv
+            z = z_conv
+
+       
+        dt, B_param, C_param = self._build_ssm_params(x, seqlen)
+
+        y_forward = selective_scan_fn(
+            x,
+            dt,
+            A,
+            B_param,
+            C_param,
+            self.D.float(),
+            z=None,
+            delta_bias=self.dt_proj.bias.float(),
+            delta_softplus=True,
+        )
+
+        if self.mode == 'temporal' and self.temporal_bidirectional:
+            x_rev = torch.flip(x, dims=[-1])
+            dt_rev, B_param_rev, C_param_rev = self._build_ssm_params(x_rev, seqlen)
+            y_backward_rev = selective_scan_fn(
+                x_rev,
+                dt_rev,
+                A,
+                B_param_rev,
+                C_param_rev,
+                self.D.float(),
+                z=None,
+                delta_bias=self.dt_proj.bias.float(),
+                delta_softplus=True,
+            )
+            y_backward = torch.flip(y_backward_rev, dims=[-1])
+            y = 0.5 * (y_forward + y_backward)
+        else:
+            y = y_forward
+
+        # Top-K 历史记忆仅作为残差外挂注入，不参与 Mamba 扫描
+        if self.mode == 'temporal':
+            y = y + alpha_t_x * t_feat_x
+            z = z + alpha_t_z * t_feat_z
 
         # 6. Z 门控合并与输出映射
         y = torch.cat([y, z], dim=1)
