@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import pkg_resources
 
@@ -16,7 +17,7 @@ from data.reader.motion_dataset import MPI3DHP, Fusion
 from utils.tools import set_random_seed, get_config, print_args, create_directory_if_not_exists
 from torch.utils.data import DataLoader
 
-from utils.learning import load_model, AverageMeter, decay_lr_exponentially
+from utils.learning import load_model, AverageMeter
 from utils.tools import count_param_numbers
 from utils.utils_3dhp import *
 
@@ -31,7 +32,7 @@ def parse_args():
     parser.add_argument('--new-checkpoint', type=str, metavar='PATH', default='mpi-checkpoint',
                         help='new checkpoint directory')
     parser.add_argument('-sd', '--seed', default=1, type=int, help='random seed')
-    parser.add_argument('--num-cpus', default=16, type=int, help='Number of CPU cores')
+    parser.add_argument('--num-cpus', default=12, type=int, help='Number of CPU cores')
     parser.add_argument('--use-wandb', action='store_true')
     parser.add_argument('--wandb-name', default=None, type=str)
     parser.add_argument('--wandb-run-id', default=None, type=str)
@@ -39,6 +40,34 @@ def parse_args():
     parser.add_argument('--eval-only', action='store_true')
     opts = parser.parse_args()
     return opts
+
+
+def set_optimizer_lr(optimizer, lr):
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
+
+
+def get_epoch_lr(args, epoch, base_lr):
+    scheduler_type = str(getattr(args, 'lr_scheduler', 'exponential')).lower()
+
+    if scheduler_type == 'cosine':
+        warmup_epochs = max(0, int(getattr(args, 'warmup_epochs', 0)))
+        total_epochs = max(1, int(getattr(args, 'epochs', 1)))
+        min_lr_scale = float(getattr(args, 'min_lr_scale', 0.1))
+        min_lr_scale = max(0.0, min(1.0, min_lr_scale))
+        min_lr = base_lr * min_lr_scale
+
+        if warmup_epochs > 0 and epoch < warmup_epochs:
+            return base_lr * float(epoch + 1) / float(warmup_epochs)
+
+        cosine_total = max(1, total_epochs - warmup_epochs)
+        cosine_epoch = max(0, epoch - warmup_epochs)
+        progress = min(1.0, float(cosine_epoch) / float(max(1, cosine_total - 1)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr + (base_lr - min_lr) * cosine
+
+    lr_decay = float(getattr(args, 'lr_decay', 0.99))
+    return base_lr * (lr_decay ** epoch)
 
 
 def train_one_epoch(args, model, train_loader, optimizer, losses):
@@ -103,10 +132,11 @@ def input_augmentation(input_2D, model, joints_left, joints_right):
 
 def evaluate(model, test_loader, n_frames):
     model.eval()
-    joints_left = [5, 6, 7, 11, 12, 13]
-    joints_right = [2, 3, 4, 8, 9, 10]
+    joints_left = [4, 5, 6, 11, 12, 13]
+    joints_right = [1, 2, 3, 14, 15, 16]
 
     data_inference = {}
+    data_error = {}  # per-sequence per-joint errors for PCK/AUC
     error_sum_test = AccumLoss()
 
     for data in tqdm(test_loader, 0):
@@ -116,7 +146,7 @@ def evaluate(model, test_loader, n_frames):
         N = input_2D.size(0)
 
         out_target = gt_3D.clone().view(N, -1, 17, 3)
-        out_target[:, :, 14] = 0
+        out_target[:, :, 0] = 0
         gt_3D = gt_3D.view(N, -1, 17, 3).type(torch.cuda.FloatTensor)
 
         input_2D, output_3D = input_augmentation(input_2D, model, joints_left, joints_right)
@@ -125,31 +155,60 @@ def evaluate(model, test_loader, n_frames):
         pad = (n_frames - 1) // 2
         pred_out = output_3D[:, pad].unsqueeze(1)
 
-        pred_out[..., 14, :] = 0
+        pred_out[..., 0, :] = 0
         pred_out = denormalize(pred_out, seq)
 
-        pred_out = pred_out - pred_out[..., 14:15, :] # Root-relative prediction
-        
-        inference_out = pred_out + out_target[..., 14:15, :] # final inference (for PCK and AUC) is not root relative
+        pred_out_rr = pred_out - pred_out[..., 0:1, :]  # Root-relative prediction
+        inference_out = pred_out_rr + out_target[..., 0:1, :]  # final inference (for submission) is not root relative
+        out_target_rr = out_target - out_target[..., 0:1, :]  # Root-relative target
 
-        out_target = out_target - out_target[..., 14:15, :] # Root-relative prediction
+        # Per-joint per-frame 3D error (mm) for PCK/AUC
+        per_joint_error = torch.norm(pred_out_rr - out_target_rr, dim=-1)  # (N, 1, 17)
+        per_joint_error = per_joint_error.squeeze(1)  # (N, 17)
 
-        joint_error_test = mpjpe_cal(pred_out, out_target).item()
+        joint_error_test = mpjpe_cal(pred_out_rr, out_target_rr).item()
 
         for seq_cnt in range(len(seq)):
             seq_name = seq[seq_cnt]
             if seq_name in data_inference:
                 data_inference[seq_name] = np.concatenate(
                     (data_inference[seq_name], inference_out[seq_cnt].permute(2, 1, 0).cpu().numpy()), axis=2)
+                data_error[seq_name] = np.concatenate(
+                    (data_error[seq_name], per_joint_error[seq_cnt].cpu().numpy()[np.newaxis, :]), axis=0)
             else:
                 data_inference[seq_name] = inference_out[seq_cnt].permute(2, 1, 0).cpu().numpy()
-        
+                data_error[seq_name] = per_joint_error[seq_cnt].cpu().numpy()[np.newaxis, :]
+
         error_sum_test.update(joint_error_test * N, N)
+
+    # Overall MPJPE
+    print(f'Protocol #1 Error (MPJPE): {error_sum_test.avg:.2f} mm')
+
+    # Overall PCK@150mm and AUC (official MPI protocol)
+    all_errors = np.concatenate([data_error[s] for s in sorted(data_error.keys())], axis=0)
+    pck, auc = compute_pck_auc(all_errors)
+
+    print(f'\n{"="*55}')
+    print(f'Overall PCK@150mm / AUC (MPI-3DHP official protocol):')
+    print(f'{"Group":<8} {"PCK@150":>10} {"AUC":>10}')
+    print(f'{"-"*28}')
+    for group in PCK_JOINT_GROUPS:
+        print(f'{group:<8} {pck[group]:>9.2f}% {auc[group]:>9.2f}%')
+    print(f'{"-"*28}')
+    print(f'{"Total":<8} {pck["Total"]:>9.2f}% {auc["Total"]:>9.2f}%')
+
+    # Per-sequence breakdown
+    print(f'\nPer-sequence results:')
+    print(f'{"Seq":<8} {"MPJPE":>10} {"PCK":>10} {"AUC":>10}')
+    print(f'{"-"*38}')
+    for seq_name in sorted(data_error.keys()):
+        seq_mpjpe = np.mean(data_error[seq_name])
+        seq_pck, seq_auc = compute_pck_auc(data_error[seq_name])
+        print(f'{seq_name:<8} {seq_mpjpe:>9.2f}mm {seq_pck["Total"]:>9.2f}% {seq_auc["Total"]:>9.2f}%')
+    print(f'{"="*55}\n')
 
     for seq_name in data_inference.keys():
         data_inference[seq_name] = data_inference[seq_name][:, :, None, :]
-    
-    print(f'Protocol #1 Error (MPJPE): {error_sum_test.avg:.2f} mm')
 
     return error_sum_test.avg, data_inference
 
@@ -200,7 +259,6 @@ def train(args, opts):
     optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()),
                             lr=lr,
                             amsgrad=True)
-    lr_decay = args.lr_decay
     epoch_start = 0
     min_mpjpe = float('inf')  # Used for storing the best model
     wandb_id = opts.wandb_run_id if opts.wandb_run_id is not None else wandb.util.generate_id()
@@ -208,7 +266,7 @@ def train(args, opts):
     if opts.checkpoint:
         checkpoint_path = os.path.join(opts.checkpoint, opts.checkpoint_file if opts.checkpoint_file else "latest_epoch.pth.tr")
         if os.path.exists(checkpoint_path):
-            checkpoint = torch.load(checkpoint_path, map_location=lambda storage, loc: storage)
+            checkpoint = torch.load(checkpoint_path, map_location=lambda storage, loc: storage,weights_only=False)
             model.load_state_dict(checkpoint['model'], strict=True)
 
             if opts.resume:
@@ -281,7 +339,8 @@ def train(args, opts):
                 'eval/min_mpjpe': min_mpjpe,
             }, step=epoch + 1)
 
-        lr = decay_lr_exponentially(lr, lr_decay, optimizer)
+        lr = get_epoch_lr(args, epoch, args.learning_rate)
+        set_optimizer_lr(optimizer, lr)
 
     if opts.use_wandb:
         artifact = wandb.Artifact(f'model', type='model')
