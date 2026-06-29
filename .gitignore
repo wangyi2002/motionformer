@@ -12,3 +12,10 @@ __pycache__/
 *.py[cod]
 .vscode/
 .DS_Stor
+mpi-checkpoint/
+mpi_inf_3dhp/
+
+mpi-checkpoint/
+mpi_inf_3dhp/
+*.pth
+*.zip
