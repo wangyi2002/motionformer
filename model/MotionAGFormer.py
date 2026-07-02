@@ -8,7 +8,7 @@ from model.modules.attention import Attention
 from model.modules.graph import GCN
 from model.modules.mlp import MLP
 from model.modules.tcn import MultiScaleTCN
-from model.modules.mamba import MAM
+from model.modules.mambav0 import MAM
 from model.modules.hypergraph import HGN
 # from model.modules.dyt import DyT
 # from mamba_ssm import Mamba2
