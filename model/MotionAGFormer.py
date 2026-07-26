@@ -8,7 +8,7 @@ from model.modules.attention import Attention
 from model.modules.graph import GCN
 from model.modules.mlp import MLP
 from model.modules.tcn import MultiScaleTCN
-from model.modules.mambav0 import MAM
+from model.modules.mamba import MAM
 from model.modules.hypergraph import HGN
 # from model.modules.dyt import DyT
 # from mamba_ssm import Mamba2
@@ -43,10 +43,8 @@ class AGFormerBlock(nn.Module):
         elif mixer_type == "ms-tcn":
             self.mixer = MultiScaleTCN(in_channels=dim, out_channels=dim)
         elif mixer_type == "mamba":
+            # Mamba2 默认: d_state=128, d_conv=4, expand=2, headdim=64
             self.mixer = MAM(d_model=dim,
-                             d_state=8,
-                             d_conv=3,
-                             expand=1,
                              mode=mode,
                              temporal_bidirectional=mamba_temporal_bidirectional,
                              temporal_topk=mamba_temporal_topk,
@@ -132,6 +130,23 @@ class MotionAGFormerBlock(nn.Module):
                                               mamba_temporal_bidirectional=mamba_temporal_bidirectional,
                                               mamba_temporal_topk=mamba_temporal_topk,
                                               mamba_temporal_topk_causal=mamba_temporal_topk_causal)
+            self.temporal = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
+                                               qk_scale, use_layer_scale, layer_scale_init_value,
+                                               mode='temporal', mixer_type="mamba",
+                                               use_temporal_similarity=use_temporal_similarity,
+                                               neighbour_num=neighbour_num,
+                                               n_frames=n_frames,
+                                               mamba_temporal_bidirectional=mamba_temporal_bidirectional,
+                                               mamba_temporal_topk=mamba_temporal_topk,
+                                               mamba_temporal_topk_causal=mamba_temporal_topk_causal)
+        elif mod == "hybrid":
+        # Hybrid branch: spatial Attention (精细关节建模) + temporal Mamba (高效时间建模)
+            self.spatial = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
+                                              qk_scale, use_layer_scale, layer_scale_init_value,
+                                              mode='spatial', mixer_type="attention",
+                                              use_temporal_similarity=use_temporal_similarity,
+                                              neighbour_num=neighbour_num,
+                                              n_frames=n_frames)
             self.temporal = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
                                                qk_scale, use_layer_scale, layer_scale_init_value,
                                                mode='temporal', mixer_type="mamba",
@@ -228,109 +243,47 @@ def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., 
                   mamba_temporal_topk=5,
                   mamba_temporal_topk_causal=False):
     """
-    generates MotionAGFormer layers
+    Generates MotionAGFormer layers with 3-stage progressive allocation:
+
+      Stage 1 ── Mamba (M/M):   spatial Mamba + temporal Mamba
+      Stage 2 ── Hybrid (A/M):  spatial Attention + temporal Mamba
+      Stage 3 ── Attention (A/A): spatial Attention + temporal Attention  (固定 8 层)
+
+    前 (n_layers - 8) 层按 1:1 分配 Stage 1 和 Stage 2。
     """
+    n_attn_tail = 8
+    n_front = n_layers - n_attn_tail
+    n_mamba = n_front // 2
+    n_hybrid = n_front - n_mamba
+
     layers = []
 
-    for i in range(n_layers):
-        if i < (n_layers*1/3)-1:
-            layers.append(MotionAGFormerBlock(dim=dim,
-                                          mod="mamba",
-                                          mlp_ratio=mlp_ratio,
-                                          act_layer=act_layer,
-                                          attn_drop=attn_drop,
-                                          drop=drop_rate,
-                                          drop_path=drop_path_rate,
-                                          num_heads=num_heads,
-                                          use_layer_scale=use_layer_scale,
-                                          layer_scale_init_value=layer_scale_init_value,
-                                          qkv_bias=qkv_bias,
-                                          qk_scale=qkv_scale,
-                                          use_adaptive_fusion=use_adaptive_fusion,
-                                          hierarchical=hierarchical,
-                                          use_temporal_similarity=use_temporal_similarity,
-                                          temporal_connection_len=temporal_connection_len,
-                                          use_tcn=use_tcn,
-                                          graph_only=graph_only,
-                                          neighbour_num=neighbour_num,
-                                          n_frames=n_frames,
-                                          mamba_temporal_bidirectional=mamba_temporal_bidirectional,
-                                          mamba_temporal_topk=mamba_temporal_topk,
-                                          mamba_temporal_topk_causal=mamba_temporal_topk_causal))
-        elif (n_layers*1/3)-1 < i < (n_layers*2/3)-1:
-            layers.append(MotionAGFormerBlock(dim=dim,
-                                              mod="attention",
-                                              mlp_ratio=mlp_ratio,
-                                              act_layer=act_layer,
-                                              attn_drop=attn_drop,
-                                              drop=drop_rate,
-                                              drop_path=drop_path_rate,
-                                              num_heads=num_heads,
-                                              use_layer_scale=use_layer_scale,
-                                              layer_scale_init_value=layer_scale_init_value,
-                                              qkv_bias=qkv_bias,
-                                              qk_scale=qkv_scale,
-                                              use_adaptive_fusion=use_adaptive_fusion,
-                                              hierarchical=hierarchical,
-                                              use_temporal_similarity=use_temporal_similarity,
-                                              temporal_connection_len=temporal_connection_len,
-                                              use_tcn=use_tcn,
-                                              graph_only=graph_only,
-                                              neighbour_num=neighbour_num,
-                                              n_frames=n_frames,
-                                              mamba_temporal_bidirectional=mamba_temporal_bidirectional,
-                                              mamba_temporal_topk=mamba_temporal_topk,
-                                              mamba_temporal_topk_causal=mamba_temporal_topk_causal))
-        elif (n_layers*2/3)-1 < i < (n_layers*5/6)-1:
-            layers.append(MotionAGFormerBlock(dim=dim,
-                                              mod="mamba",
-                                              mlp_ratio=mlp_ratio,
-                                              act_layer=act_layer,
-                                              attn_drop=attn_drop,
-                                              drop=drop_rate,
-                                              drop_path=drop_path_rate,
-                                              num_heads=num_heads,
-                                              use_layer_scale=use_layer_scale,
-                                              layer_scale_init_value=layer_scale_init_value,
-                                              qkv_bias=qkv_bias,
-                                              qk_scale=qkv_scale,
-                                              use_adaptive_fusion=use_adaptive_fusion,
-                                              hierarchical=hierarchical,
-                                              use_temporal_similarity=use_temporal_similarity,
-                                              temporal_connection_len=temporal_connection_len,
-                                              use_tcn=use_tcn,
-                                              graph_only=graph_only,
-                                              neighbour_num=neighbour_num,
-                                              n_frames=n_frames,
-                                              mamba_temporal_bidirectional=mamba_temporal_bidirectional,
-                                              mamba_temporal_topk=mamba_temporal_topk,
-                                              mamba_temporal_topk_causal=mamba_temporal_topk_causal))
-        else:
-            layers.append(MotionAGFormerBlock(dim=dim,
-                                              mod="attention",
-                                              mlp_ratio=mlp_ratio,
-                                              act_layer=act_layer,
-                                              attn_drop=attn_drop,
-                                              drop=drop_rate,
-                                              drop_path=drop_path_rate,
-                                              num_heads=num_heads,
-                                              use_layer_scale=use_layer_scale,
-                                              layer_scale_init_value=layer_scale_init_value,
-                                              qkv_bias=qkv_bias,
-                                              qk_scale=qkv_scale,
-                                              use_adaptive_fusion=use_adaptive_fusion,
-                                              hierarchical=hierarchical,
-                                              use_temporal_similarity=use_temporal_similarity,
-                                              temporal_connection_len=temporal_connection_len,
-                                              use_tcn=use_tcn,
-                                              graph_only=graph_only,
-                                              neighbour_num=neighbour_num,
-                                              n_frames=n_frames,
-                                              mamba_temporal_bidirectional=mamba_temporal_bidirectional,
-                                              mamba_temporal_topk=mamba_temporal_topk,
-                                              mamba_temporal_topk_causal=mamba_temporal_topk_causal))
-    layers = nn.Sequential(*layers)
+    block_kwargs = dict(
+        dim=dim, mlp_ratio=mlp_ratio, act_layer=act_layer, attn_drop=attn_drop,
+        drop=drop_rate, drop_path=drop_path_rate, num_heads=num_heads,
+        use_layer_scale=use_layer_scale, layer_scale_init_value=layer_scale_init_value,
+        qkv_bias=qkv_bias, qk_scale=qkv_scale,
+        use_adaptive_fusion=use_adaptive_fusion, hierarchical=hierarchical,
+        use_temporal_similarity=use_temporal_similarity, temporal_connection_len=temporal_connection_len,
+        use_tcn=use_tcn, graph_only=graph_only, neighbour_num=neighbour_num, n_frames=n_frames,
+        mamba_temporal_bidirectional=mamba_temporal_bidirectional,
+        mamba_temporal_topk=mamba_temporal_topk,
+        mamba_temporal_topk_causal=mamba_temporal_topk_causal,
+    )
 
+    # Stage 1: Mamba (M/M) — 高效时空特征提取
+    for _ in range(n_mamba):
+        layers.append(MotionAGFormerBlock(mod="mamba", **block_kwargs))
+
+    # Stage 2: Hybrid (A/M) — 空间精细 Attention + 时间高效 Mamba
+    for _ in range(n_hybrid):
+        layers.append(MotionAGFormerBlock(mod="hybrid", **block_kwargs))
+
+    # Stage 3: Attention (A/A) — 全局时空聚合
+    for _ in range(n_attn_tail):
+        layers.append(MotionAGFormerBlock(mod="attention", **block_kwargs))
+
+    layers = nn.Sequential(*layers)
     return layers
 
 

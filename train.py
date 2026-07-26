@@ -271,31 +271,99 @@ def save_checkpoint(checkpoint_path, epoch, lr, optimizer, model, min_mpjpe, wan
     }, checkpoint_path)
 
 
+# def maybe_print_model_macs(args, model, device):
+#     """
+#     打印模型计算量（MACs）与换算后的 FLOPs 信息。
+#     约定：1 MAC ≈ 2 FLOPs
+#     """
+#     try:
+#         from torchprofile import profile_macs
+#     except Exception as e:
+#         print(f"[WARN] Skip MACs profiling: torchprofile unavailable ({e})")
+#         return
+
+#     try:
+#         model_for_profile = model.module if hasattr(model, 'module') else model
+#         was_training = model_for_profile.training
+#         model_for_profile.eval()
+
+#         sample = torch.randn(
+#             (1, args.n_frames, args.num_joints, args.dim_in),
+#             device=device,
+#             dtype=torch.float32,
+#         )
+
+#         with torch.no_grad():
+#             macs = profile_macs(model_for_profile, sample)
+
+#         gmacs = macs / 1e9
+#         gflops = (2.0 * macs) / 1e9
+#         tflops = gflops / 1e3
+
+#         print(f"[INFO] Model MACs: {macs:,.0f}")
+#         print("[INFO] Formula: FLOPs = 2 × MACs")
+#         print(f"[INFO] Approx FLOPs: {gflops:.3f} GFLOPs ({tflops:.6f} TFLOPs)")
+#         print(f"[INFO] Approx MACs: {gmacs:.3f} GMACs")
+
+#         if was_training:
+#             model_for_profile.train()
+#     except Exception as e:
+#         print(f"[WARN] Failed to profile MACs: {e}")
+
 def maybe_print_model_macs(args, model, device):
     """
     打印模型计算量（MACs）与换算后的 FLOPs 信息。
     约定：1 MAC ≈ 2 FLOPs
+
+    采用多引擎回退策略，兼容 Mamba2 等自定义 Triton/CUDA 算子：
+      1. torchprofile  →  2. fvcore  →  3. calflops  →  4. 跳过
     """
+    model_for_profile = model.module if hasattr(model, 'module') else model
+    was_training = model_for_profile.training
+    model_for_profile.eval()
+
+    sample = torch.randn(
+        (1, args.n_frames, args.num_joints, args.dim_in),
+        device=device,
+        dtype=torch.float32,
+    ).contiguous()  # 确保 stride 对齐，避免 causal_conv1d 报错
+
+    macs = None
+
+    # ── 方法 1: torchprofile ──
     try:
         from torchprofile import profile_macs
-    except Exception as e:
-        print(f"[WARN] Skip MACs profiling: torchprofile unavailable ({e})")
-        return
-
-    try:
-        model_for_profile = model.module if hasattr(model, 'module') else model
-        was_training = model_for_profile.training
-        model_for_profile.eval()
-
-        sample = torch.randn(
-            (1, args.n_frames, args.num_joints, args.dim_in),
-            device=device,
-            dtype=torch.float32,
-        )
-
         with torch.no_grad():
             macs = profile_macs(model_for_profile, sample)
+    except Exception as e:
+        print(f"[WARN] torchprofile failed ({type(e).__name__}), trying fvcore...")
 
+    # ── 方法 2: fvcore ──
+    if macs is None:
+        try:
+            from fvcore.nn import FlopCountAnalysis
+            with torch.no_grad():
+                flops = FlopCountAnalysis(model_for_profile, sample).total()
+            macs = int(flops / 2.0)
+        except Exception as e:
+            print(f"[WARN] fvcore failed ({type(e).__name__}), trying calflops...")
+
+    # ── 方法 3: calflops ──
+    if macs is None:
+        try:
+            from calflops import calculate_flops
+            flops, _, = calculate_flops(
+                model_for_profile,
+                input_shape=(1, args.n_frames, args.num_joints, args.dim_in),
+                output_as_string=False,
+                print_detailed=False,
+            )
+            macs = int(flops / 2.0)
+        except Exception as e:
+            print(f"[WARN] calflops failed ({type(e).__name__})")
+
+    # ── 输出结果 ──
+    if macs is not None:
         gmacs = macs / 1e9
         gflops = (2.0 * macs) / 1e9
         tflops = gflops / 1e3
@@ -304,11 +372,16 @@ def maybe_print_model_macs(args, model, device):
         print("[INFO] Formula: FLOPs = 2 × MACs")
         print(f"[INFO] Approx FLOPs: {gflops:.3f} GFLOPs ({tflops:.6f} TFLOPs)")
         print(f"[INFO] Approx MACs: {gmacs:.3f} GMACs")
+    else:
+        n_params = sum(p.numel() for p in model_for_profile.parameters() if p.requires_grad)
+        print(f"[WARN] All profiling engines failed (custom Triton/CUDA ops not traceable).")
+        print(f"[INFO] Trainable parameters: {n_params:,}")
+        print(f"[INFO] Suggestion: switch DataParallel → DDP, or run `pip install fvcore calflops`")
 
-        if was_training:
-            model_for_profile.train()
-    except Exception as e:
-        print(f"[WARN] Failed to profile MACs: {e}")
+    if was_training:
+        model_for_profile.train()
+
+
 
 
 def backup_best_checkpoint(checkpoint_path_best, epoch, mpjpe):

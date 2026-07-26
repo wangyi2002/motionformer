@@ -1,7 +1,7 @@
 import argparse
 import os
 import pkg_resources
-
+import gc
 import numpy as np
 import scipy.io as scio
 import torch
@@ -31,7 +31,7 @@ def parse_args():
     parser.add_argument('--new-checkpoint', type=str, metavar='PATH', default='mpi-checkpoint',
                         help='new checkpoint directory')
     parser.add_argument('-sd', '--seed', default=1, type=int, help='random seed')
-    parser.add_argument('--num-cpus', default=16, type=int, help='Number of CPU cores')
+    parser.add_argument('--num-cpus', default=12, type=int, help='Number of CPU cores')
     parser.add_argument('--use-wandb', action='store_true')
     parser.add_argument('--wandb-name', default=None, type=str)
     parser.add_argument('--wandb-run-id', default=None, type=str)
@@ -103,11 +103,15 @@ def input_augmentation(input_2D, model, joints_left, joints_right):
 
 def evaluate(model, test_loader, n_frames):
     model.eval()
-    joints_left = [5, 6, 7, 11, 12, 13]
-    joints_right = [2, 3, 4, 8, 9, 10]
+    # [FIX] H36M order: lhip=1,lknee=2,lankle=3, lsho=14,lelb=15,lwri=16
+    #                    rhip=4,rknee=5,rankle=6, rsho=11,relb=12,rwri=13
+    joints_left  = [1, 2, 3, 14, 15, 16]
+    joints_right = [4, 5, 6, 11, 12, 13]
+    ROOT_IDX = 0  # [FIX] pelvis in H36M order
 
     data_inference = {}
     error_sum_test = AccumLoss()
+    all_errors = []  # 收集每帧逐关节误差用于 AUC
 
     for data in tqdm(test_loader, 0):
         batch_cam, gt_3D, input_2D, seq, scale, bb_box = data
@@ -116,7 +120,7 @@ def evaluate(model, test_loader, n_frames):
         N = input_2D.size(0)
 
         out_target = gt_3D.clone().view(N, -1, 17, 3)
-        out_target[:, :, 14] = 0
+        out_target[:, :, ROOT_IDX] = 0
         gt_3D = gt_3D.view(N, -1, 17, 3).type(torch.cuda.FloatTensor)
 
         input_2D, output_3D = input_augmentation(input_2D, model, joints_left, joints_right)
@@ -125,16 +129,19 @@ def evaluate(model, test_loader, n_frames):
         pad = (n_frames - 1) // 2
         pred_out = output_3D[:, pad].unsqueeze(1)
 
-        pred_out[..., 14, :] = 0
+        pred_out[..., ROOT_IDX, :] = 0
         pred_out = denormalize(pred_out, seq)
 
-        pred_out = pred_out - pred_out[..., 14:15, :] # Root-relative prediction
-        
-        inference_out = pred_out + out_target[..., 14:15, :] # final inference (for PCK and AUC) is not root relative
+        pred_out = pred_out - pred_out[..., ROOT_IDX:ROOT_IDX + 1, :]     # root-relative to pelvis
+        inference_out = pred_out + out_target[..., ROOT_IDX:ROOT_IDX + 1, :]
 
-        out_target = out_target - out_target[..., 14:15, :] # Root-relative prediction
+        out_target = out_target - out_target[..., ROOT_IDX:ROOT_IDX + 1, :]
 
         joint_error_test = mpjpe_cal(pred_out, out_target).item()
+
+        # 收集逐关节误差 (mm) 用于 AUC
+        per_joint_error = torch.norm(pred_out.squeeze(1) - out_target.squeeze(1), dim=-1)  # (N, 17)
+        all_errors.append(per_joint_error.cpu().numpy())
 
         for seq_cnt in range(len(seq)):
             seq_name = seq[seq_cnt]
@@ -143,15 +150,24 @@ def evaluate(model, test_loader, n_frames):
                     (data_inference[seq_name], inference_out[seq_cnt].permute(2, 1, 0).cpu().numpy()), axis=2)
             else:
                 data_inference[seq_name] = inference_out[seq_cnt].permute(2, 1, 0).cpu().numpy()
-        
-        error_sum_test.update(joint_error_test * N, N)
 
+        error_sum_test.update(joint_error_test * N, N)
+        # 手动销毁当前 Batch 显存中的大张量
+        del input_2D, output_3D, pred_out, out_target, inference_out, gt_3D, batch_cam
+        
     for seq_name in data_inference.keys():
         data_inference[seq_name] = data_inference[seq_name][:, :, None, :]
-    
-    print(f'Protocol #1 Error (MPJPE): {error_sum_test.avg:.2f} mm')
 
-    return error_sum_test.avg, data_inference
+    # ── 计算 PCK @ 150mm 和 AUC ──
+    all_errors = np.concatenate(all_errors, axis=0)  # (total_frames, 17)
+    pck_150 = np.mean(all_errors < 150) * 100.0      # PCK@150
+    auc = calc_auc(all_errors, max_threshold=150, step=5)
+
+    print(f'Protocol #1 Error (MPJPE): {error_sum_test.avg:.2f} mm')
+    print(f'PCK  @ 150mm:             {pck_150:.2f}%')
+    print(f'AUC  (0-150mm):           {auc:.4f}')
+
+    return error_sum_test.avg, pck_150, auc, data_inference
 
 
 def save_checkpoint(checkpoint_path, epoch, lr, optimizer, model, min_mpjpe, wandb_id):
@@ -256,7 +272,10 @@ def train(args, opts):
     
         train_one_epoch(args, model, train_loader, optimizer, losses)
         with torch.no_grad():
-            mpjpe, data_inference = evaluate(model, test_loader, args.n_frames)
+            mpjpe, pck, auc, data_inference = evaluate(model, test_loader, args.n_frames)
+        
+        torch.cuda.empty_cache()
+        gc.collect()
 
         if mpjpe < min_mpjpe:
             min_mpjpe = mpjpe
@@ -278,6 +297,8 @@ def train(args, opts):
                 'train/angle_velocity': losses['angle_velocity'].avg,
                 'train/total': losses['total'].avg,
                 'eval/mpjpe': mpjpe,
+                'eval/pck@150': pck,
+                'eval/auc': auc,
                 'eval/min_mpjpe': min_mpjpe,
             }, step=epoch + 1)
 
@@ -301,4 +322,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[INFO] 捕捉到 Ctrl+C 中断，正在清理显存与子进程...")
+        torch.cuda.empty_cache()
+        gc.collect()
+    
