@@ -5,6 +5,7 @@ import torch.nn.functional as F
 import math
 from einops import rearrange, repeat
 from mamba_ssm import Mamba2 as _Mamba2
+from model.modules.msm_dt import MotionAwareDtProjection
 
 
 # ==============================================================================
@@ -165,6 +166,7 @@ class MAM(nn.Module):
             layer_idx=None,
             device=None,
             dtype=None,
+            temporal_msm=True,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
@@ -173,6 +175,7 @@ class MAM(nn.Module):
         self.temporal_bidirectional = temporal_bidirectional
         self.temporal_topk = temporal_topk
         self.temporal_topk_causal = temporal_topk_causal
+        self.temporal_msm = bool(temporal_msm) and mode == "temporal"
 
         # ── 核心 Mamba2 引擎 ──
         # Mamba2 内部: in_proj → split(z,xBC,dt) → conv1d(xBC) → SSD → y*silu(z) → out_proj
@@ -194,6 +197,13 @@ class MAM(nn.Module):
             device=device,
             dtype=dtype,
         )
+
+        # MSM changes only the packed dt logits. The original Mamba2 forward,
+        # softplus/dt_bias, convolution and fused SSD kernel remain in control.
+        if self.temporal_msm:
+            self.mamba2.in_proj = MotionAwareDtProjection.from_linear(
+                self.mamba2.in_proj, self.mamba2.nheads
+            )
 
         # ── GCN 辅助模块 (你的核心创新，完整保留) ──
         if self.mode == 'spatial':
@@ -280,3 +290,4 @@ class MAM(nn.Module):
             raise ValueError(f"Invalid mode: {self.mode}")
 
         return out
+

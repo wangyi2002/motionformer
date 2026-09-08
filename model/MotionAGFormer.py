@@ -25,7 +25,8 @@ class AGFormerBlock(nn.Module):
                  temporal_connection_len=1, neighbour_num=4, n_frames=243,
                  mamba_temporal_bidirectional=True,
                  mamba_temporal_topk=5,
-                 mamba_temporal_topk_causal=False):
+                 mamba_temporal_topk_causal=False,
+                 mamba_temporal_msm=True):
         super().__init__()
 
         self.norm1 = nn.LayerNorm(dim)
@@ -49,6 +50,7 @@ class AGFormerBlock(nn.Module):
                              temporal_bidirectional=mamba_temporal_bidirectional,
                              temporal_topk=mamba_temporal_topk,
                              temporal_topk_causal=mamba_temporal_topk_causal,
+                             temporal_msm=mamba_temporal_msm,
                              )
             # self.mixer = Mamba2(
             #                 # This module uses roughly 3 * expand * d_model^2 parameters
@@ -101,7 +103,8 @@ class MotionAGFormerBlock(nn.Module):
                  temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243,
                  mamba_temporal_bidirectional=True,
                  mamba_temporal_topk=5,
-                 mamba_temporal_topk_causal=False):
+                 mamba_temporal_topk_causal=False,
+                 mamba_temporal_msm=True):
         super().__init__()
         self.hierarchical = hierarchical
         dim = dim // 2 if hierarchical else dim
@@ -129,7 +132,8 @@ class MotionAGFormerBlock(nn.Module):
                                               n_frames=n_frames,
                                               mamba_temporal_bidirectional=mamba_temporal_bidirectional,
                                               mamba_temporal_topk=mamba_temporal_topk,
-                                              mamba_temporal_topk_causal=mamba_temporal_topk_causal)
+                                              mamba_temporal_topk_causal=mamba_temporal_topk_causal,
+                                              mamba_temporal_msm=mamba_temporal_msm)
             self.temporal = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
                                                qk_scale, use_layer_scale, layer_scale_init_value,
                                                mode='temporal', mixer_type="mamba",
@@ -138,7 +142,8 @@ class MotionAGFormerBlock(nn.Module):
                                                n_frames=n_frames,
                                                mamba_temporal_bidirectional=mamba_temporal_bidirectional,
                                                mamba_temporal_topk=mamba_temporal_topk,
-                                               mamba_temporal_topk_causal=mamba_temporal_topk_causal)
+                                               mamba_temporal_topk_causal=mamba_temporal_topk_causal,
+                                               mamba_temporal_msm=mamba_temporal_msm)
         elif mod == "hybrid":
         # Hybrid branch: spatial Attention (精细关节建模) + temporal Mamba (高效时间建模)
             self.spatial = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
@@ -155,7 +160,8 @@ class MotionAGFormerBlock(nn.Module):
                                                n_frames=n_frames,
                                                mamba_temporal_bidirectional=mamba_temporal_bidirectional,
                                                mamba_temporal_topk=mamba_temporal_topk,
-                                               mamba_temporal_topk_causal=mamba_temporal_topk_causal)
+                                               mamba_temporal_topk_causal=mamba_temporal_topk_causal,
+                                               mamba_temporal_msm=mamba_temporal_msm)
 
         # ST Graph branch
         # if graph_only:
@@ -241,7 +247,8 @@ def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., 
                   temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243,
                   mamba_temporal_bidirectional=True,
                   mamba_temporal_topk=5,
-                  mamba_temporal_topk_causal=False):
+                  mamba_temporal_topk_causal=False,
+                  mamba_temporal_msm=True):
     """
     Generates MotionAGFormer layers with 3-stage progressive allocation:
 
@@ -269,6 +276,7 @@ def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., 
         mamba_temporal_bidirectional=mamba_temporal_bidirectional,
         mamba_temporal_topk=mamba_temporal_topk,
         mamba_temporal_topk_causal=mamba_temporal_topk_causal,
+        mamba_temporal_msm=mamba_temporal_msm,
     )
 
     # Stage 1: Mamba (M/M) — 高效时空特征提取
@@ -299,7 +307,8 @@ class MotionAGFormer(nn.Module):
                  neighbour_num=4, n_frames=243,
                  mamba_temporal_bidirectional=True,
                  mamba_temporal_topk=5,
-                 mamba_temporal_topk_causal=False):
+                 mamba_temporal_topk_causal=False,
+                 mamba_temporal_msm=True):
         """
         :param n_layers: Number of layers.
         :param dim_in: Input dimension.
@@ -368,7 +377,8 @@ class MotionAGFormer(nn.Module):
                                     n_frames=n_frames,
                                     mamba_temporal_bidirectional=mamba_temporal_bidirectional,
                                     mamba_temporal_topk=mamba_temporal_topk,
-                                    mamba_temporal_topk_causal=mamba_temporal_topk_causal)
+                                    mamba_temporal_topk_causal=mamba_temporal_topk_causal,
+                                    mamba_temporal_msm=mamba_temporal_msm)
 
         self.rep_logit = nn.Sequential(OrderedDict([
             ('fc', nn.Linear(dim_feat, dim_rep)),
@@ -446,3 +456,4 @@ def _test():
 
 if __name__ == '__main__':
     _test()
+

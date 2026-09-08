@@ -58,7 +58,8 @@ def load_model(args):
                                n_frames=args.n_frames,
                                mamba_temporal_bidirectional=getattr(args, 'mamba_temporal_bidirectional', True),
                                mamba_temporal_topk=getattr(args, 'mamba_temporal_topk', 5),
-                               mamba_temporal_topk_causal=getattr(args, 'mamba_temporal_topk_causal', False))
+                               mamba_temporal_topk_causal=getattr(args, 'mamba_temporal_topk_causal', False),
+                               mamba_temporal_msm=getattr(args, 'mamba_temporal_msm', True))
     else:
         raise Exception("Undefined model name")
 

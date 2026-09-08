@@ -189,6 +189,13 @@ def _profile_mamba2_core(
         + _weight_numel(out_proj)
     )
 
+    # MSM reuses the current-frame dt rows in in_proj and adds only a
+    # previous-frame projection. T=1 executes an empty previous-frame matmul.
+    previous_weight = getattr(in_proj, "previous_weight", None)
+    if previous_weight is not None:
+        _add(categories, mamba_msm_dt=executions * joints * max(frames - 1, 0)
+             * int(previous_weight.numel()))
+
     d_inner = int(
         getattr(core, "d_inner", getattr(out_proj, "in_features", 0))
     )
@@ -536,3 +543,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
