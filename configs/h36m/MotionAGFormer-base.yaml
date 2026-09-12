@@ -14,7 +14,7 @@ train_2d: False
 
 # Model
 model_name: MotionAGFormer
-n_layers: 30
+n_layers: 26
 dim_feat: 128
 dim_rep: 512
 dim_in: 3
