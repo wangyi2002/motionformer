@@ -6,7 +6,8 @@ checkpoint/
 data/
 demos/
 figure/
-
+mpi_inf_3dhp/
+mpi-checkpoint/
 __pycache__/
 *.py[cod]
 .vscode/
