@@ -4,7 +4,6 @@
 wandb/
 checkpoint/
 data/
-configs/
 demos/
 figure/
 mpi_inf_3dhp/
