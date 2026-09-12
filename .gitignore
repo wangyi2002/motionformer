@@ -4,7 +4,7 @@
 wandb/
 checkpoint/
 data/
-configs/
+
 demos/
 figure/
 
