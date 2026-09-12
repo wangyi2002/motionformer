@@ -17,6 +17,7 @@ model_name: MotionAGFormer
 n_layers: 30
 dim_feat: 128
 dim_rep: 512
+dim_in: 3
 dim_out: 3
 mlp_ratio: 4
 mamba_mlp_ratio: 0
